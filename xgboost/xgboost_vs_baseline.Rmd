@@ -1,0 +1,185 @@
+---
+title: "XGBoost vs. Baseline: Next-Day Hourly Demand in New England"
+author: "Ishan Rai"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+geometry: margin=1in
+output:
+  pdf_document: default
+  html_document:
+    code_folding: hide
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.width = 6.5,
+                      fig.height = 3.6, fig.align = "center",
+                      dev.args = list(pdf = list(encoding = "WinAnsi.enc")))
+library(tidyverse)
+library(parsnip)
+set.seed(5110)
+theme_set(theme_minimal(base_size = 11) + theme(legend.position = "top"))
+xgb_labels <- c(none = "XGBoost (calendar + lags)",
+                forecast = "XGBoost (calendar + lags + forecast weather)")
+xgb_label <- xgb_labels[["forecast"]]  # the version used after the first chart
+cols <- set_names(c("grey20", "#2a78d6", "#eb6834", "#1baf7a"),
+                  c("Actual", xgb_label, "ISO forecast", "Seasonal naive"))
+```
+
+ISO New England hourly demand (EIA-930) with load-weighted weather. Train 2019–2023, test
+2024–2025. Baselines: **ISO forecast** (ISO's published day-ahead forecast) and **seasonal
+naive** (same hour one week earlier). XGBoost uses **calendar** features (hour, day of week,
+time of year, holidays) and **lags** (demand 2 and 7 days earlier), with and without weather
+(first chart).
+
+```{r data}
+holidays <- c("USNewYearsDay", "USMLKingsBirthday", "USWashingtonsBirthday", "USMemorialDay",
+              "USIndependenceDay", "USLaborDay", "USColumbusDay", "USVeteransDay",
+              "USThanksgivingDay", "USChristmasDay") |>
+  map(\(f) as.Date(getExportedValue("timeDate", f)(2019:2025))) |>
+  list_c()
+# Day after Thanksgiving and Christmas Eve also behave like holidays
+holidays <- c(holidays, holidays[month(holidays) == 11 & day(holidays) > 21] + 1,
+              as.Date(paste0(2019:2025, "-12-24")))
+
+ne <- read_csv("../data/isne_hourly.csv") |>
+  select(-net_generation) |>
+  filter(between(demand, 5000, 30000)) |>
+  mutate(local = with_tz(utc_time - hours(1), "America/New_York"),  # EIA stamps hour end
+         date = as_date(local), hour = hour(local), dow = wday(local, week_start = 1),
+         month = month(local), yday = yday(local), year = year(local),
+         holiday = date %in% holidays, weekend = dow >= 6,
+         hdd = pmax(65 - temp, 0), cdd = pmax(temp - 65, 0),
+
+         # Demand already known when a day-ahead forecast is made
+         lag_48 = demand[match(utc_time - hours(48), utc_time)],
+         lag_168 = demand[match(utc_time - hours(168), utc_time)]) |>
+  drop_na()
+```
+
+```{r model}
+train <- filter(ne, year <= 2023)
+test <- filter(ne, year %in% 2024:2025)
+
+# Fit XGBoost to predict demand from every other column of `data`
+fit_xgb <- function(data) {
+  boost_tree(mode = "regression", trees = 800, tree_depth = 6, learn_rate = 0.05,
+             min_n = 20) |>
+    set_engine("xgboost", nthread = parallel::detectCores()) |>
+    fit(demand ~ ., data = data)
+}
+
+calendar <- c("hour", "dow", "yday", "month", "holiday", "weekend", "lag_48", "lag_168")
+weather <- c("temp", "dew_point", "cloud_cover", "wind_speed", "hdd", "cdd")
+
+fit_none <- fit_xgb(select(train, demand, all_of(calendar)))
+fit_weather <- fit_xgb(select(train, demand, all_of(c(calendar, weather))))
+
+# Test on the weather forecasts that would be known when forecasting (no solar forecast)
+test_fc <- mutate(test, temp = temp_fc, dew_point = dew_point_fc,
+                  cloud_cover = cloud_cover_fc, wind_speed = wind_speed_fc,
+                  hdd = pmax(65 - temp, 0), cdd = pmax(temp - 65, 0))
+
+# Test-set predictions from each version
+xgb_preds <- list(none = predict(fit_none, test)$.pred,
+                  forecast = predict(fit_weather, test_fc)$.pred)
+```
+
+```{r weather-comparison, fig.height = 2.6}
+mape <- \(pred) 100 * mean(abs(pred - test$demand) / test$demand)
+pct <- \(x) sprintf("%.2f%%", x)
+
+# Horizontal bars of test-set MAPE; `models` has columns model, mape and fill
+plot_bars <- \(models, title) models |>
+  ggplot(aes(mape, fct_rev(fct_inorder(model)))) +
+  geom_col(aes(fill = fill), width = 0.6) +
+  geom_text(aes(label = pct(mape)), hjust = -0.15, size = 3.5, color = "grey20") +
+  scale_fill_identity() +
+  scale_x_continuous(labels = \(x) paste0(x, "%"), expand = expansion(mult = c(0, 0.2))) +
+  labs(title = title, x = "MAPE", y = NULL) +
+  theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+        plot.title.position = "plot")
+
+tibble(model = c("Seasonal naive (baseline)", xgb_labels[names(xgb_preds)], "ISO forecast"),
+       mape = c(mape(test$lag_168), map_dbl(xgb_preds, mape), mape(test$iso_forecast)),
+       fill = cols[c("Seasonal naive", rep(xgb_label, length(xgb_preds)), "ISO forecast")]) |>
+  plot_bars("Test-set error by model, 2024–2025 (lower is better)")
+```
+
+The table and charts below use **XGBoost (calendar + lags + forecast weather)**: trained on observed weather,
+tested on Open-Meteo forecasts made 2 days ahead (solar dropped: no forecast available).
+
+```{r metrics}
+preds <- test |>
+  mutate(!!xgb_label := xgb_preds$forecast, `ISO forecast` = iso_forecast,
+         `Seasonal naive` = lag_168) |>
+  pivot_longer(c(all_of(xgb_label), `ISO forecast`, `Seasonal naive`),
+               names_to = "model", values_to = "pred")
+
+preds |>
+  summarise(`MAPE (%)` = 100 * mean(abs(pred - demand) / demand),
+            `MAE (MW)` = mean(abs(pred - demand)),
+            `RMSE (MW)` = sqrt(mean((pred - demand)^2)), .by = model) |>
+  arrange(`MAPE (%)`) |>
+  rename(Model = model) |>
+  knitr::kable(digits = c(0, 2, 0, 0), format.args = list(big.mark = ","), booktabs = TRUE)
+```
+
+```{r plots}
+peak <- test$date[which.max(test$demand)]
+
+preds |>
+  filter(between(date, peak - 3, peak + 3)) |>
+  ggplot(aes(local)) +
+  geom_line(aes(y = demand, color = "Actual"), data = \(d) distinct(d, local, demand)) +
+  geom_line(aes(y = pred, color = model), linetype = "22") +
+  scale_color_manual(values = cols, breaks = names(cols)) +
+  labs(title = paste("New England peak-demand week,", format(peak, "%B %Y")),
+       x = NULL, y = "Demand (MW)", color = NULL)
+
+plot_mape <- \(by, ...) preds |>
+  summarise(mape = mean(abs(pred - demand) / demand), .by = c(model, {{ by }})) |>
+  ggplot(aes({{ by }}, mape, color = model)) +
+  geom_line() +
+  geom_point() +
+  scale_color_manual(values = cols) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, NA)) +
+  labs(y = "MAPE", color = NULL, ...)
+
+plot_mape(hour, title = "Error by hour of day (2024–2025)", x = "Hour (local)")
+plot_mape(month, title = "Error by month (2024–2025)", x = NULL) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb)
+```
+
+## Could solar data close the gap with ISO?
+
+Rooftop solar lowers the demand the grid sees on sunny afternoons, and ISO's forecast accounts
+for it. Our forecast model has no solar input because the archived 2-day-ahead weather
+forecasts we use (Open-Meteo, JMA model) include no solar forecast. To see whether solar could
+close the gap, we tested the best case: the weather that actually occurred instead of
+forecasts, with and without observed solar irradiance. This is a hindsight test, not a
+forecast that could be made in practice.
+
+```{r solar, fig.height = 2.6}
+# Same weather model as above, tested on observed instead of forecast weather, plus a
+# model that also gets observed solar
+fit_weather_solar <- fit_xgb(select(train, demand, all_of(c(calendar, weather, "solar"))))
+hindsight <- c(forecast = mape(xgb_preds$forecast),
+               observed = mape(predict(fit_weather, test)$.pred),
+               solar = mape(predict(fit_weather_solar, test)$.pred),
+               iso = mape(test$iso_forecast))
+gap_closed <- with(as.list(hindsight), 100 * (forecast - solar) / (forecast - iso))
+
+tibble(model = c(xgb_label, "XGBoost (calendar + lags + observed weather)",
+                 "XGBoost (calendar + lags + observed weather + solar)", "ISO forecast"),
+       mape = hindsight,
+       fill = cols[c(rep(xgb_label, 3), "ISO forecast")]) |>
+  plot_bars("With perfect weather and solar data, 2024–2025 (lower is better)")
+```
+
+Solar helps, lowering error from `r pct(hindsight[["observed"]])` to
+`r pct(hindsight[["solar"]])`. But even with perfect weather and solar data, XGBoost stays well
+behind ISO's `r pct(hindsight[["iso"]])`: together they close only `r round(gap_closed)`% of the
+gap between our forecast model and ISO. The rest likely comes from what ISO's forecast has
+beyond weather inputs, such as separate models for each load zone and review by its
+forecasters.
+
+
