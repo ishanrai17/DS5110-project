@@ -1,0 +1,1277 @@
+---
+title: "Linear Regression for Electricity Demand Forecasting"
+author: "Jiarui Zhou"
+date: "2026-12-07"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+dir.create("figures", showWarnings = FALSE)
+
+knitr::opts_chunk$set(
+  dev = "png",
+  dpi = 300,
+  fig.path = "figures/"
+)
+```
+
+# 1. Data Loading and Inspection
+
+```{r load-data}
+shared_data <- read.csv("../data/isne_hourly.csv")
+
+observed_columns <- c(
+  "utc_time", "demand", "iso_forecast", "net_generation",
+  "temp", "dew_point", "cloud_cover", "wind_speed", "solar"
+)
+
+data <- shared_data[, observed_columns]
+
+dim(data)
+head(data)
+str(data)
+colSums(is.na(data))
+```
+
+# 2. Data Preprocessing
+
+## 2.1 Timestamp Conversion
+
+```{r timestamp-conversion}
+data$utc_time <- as.POSIXct(
+  data$utc_time,
+  format = "%Y-%m-%dT%H:%M:%SZ",
+  tz = "UTC"
+)
+
+data <- data[order(data$utc_time), ]
+
+data$local_time <- as.POSIXct(
+  data$utc_time - 3600,
+  tz = "America/New_York"
+)
+
+attr(data$local_time, "tzone") <- "America/New_York"
+
+head(data[, c("utc_time", "local_time")])
+tail(data[, c("utc_time", "local_time")])
+
+sum(is.na(data$utc_time))
+sum(duplicated(data$utc_time))
+table(as.numeric(diff(data$utc_time), units = "hours"))
+```
+
+# 3. Feature Engineering
+
+## 3.1 Calendar Features
+
+```{r calendar-features}
+data$year <- as.integer(format(data$local_time, "%Y"))
+data$month <- as.integer(format(data$local_time, "%m"))
+data$hour <- as.integer(format(data$local_time, "%H"))
+data$dow <- as.integer(format(data$local_time, "%u"))
+data$weekend <- as.integer(data$dow >= 6)
+
+head(data[, c("local_time", "year", "month", "hour", "dow", "weekend")])
+
+table(data$year)
+table(data$hour)
+table(data$dow)
+```
+
+## 3.2 Lag Features
+
+```{r lag-features}
+data$lag_48 <- c(rep(NA, 48), head(data$demand, -48))
+data$lag_168 <- c(rep(NA, 168), head(data$demand, -168))
+
+head(data[, c("local_time", "demand", "lag_48", "lag_168")])
+
+data[c(48, 49, 168, 169), c("local_time", "demand", "lag_48", "lag_168")]
+
+colSums(is.na(data[, c("lag_48", "lag_168")]))
+```
+
+## 3.3 Weather Features
+
+```{r weather-features}
+data$hdd <- pmax(65 - data$temp, 0)
+data$cdd <- pmax(data$temp - 65, 0)
+
+head(data[, c("temp", "hdd", "cdd")])
+
+summary(data[, c("temp", "hdd", "cdd")])
+
+colSums(is.na(data[, c("hdd", "cdd")]))
+```
+
+## 3.4 Holiday Features
+
+```{r holiday-features}
+data$local_date <- as.Date(data$local_time, tz = "America/New_York")
+data$day <- as.integer(format(data$local_time, "%d"))
+
+fixed_holidays <- as.Date(c(
+  paste0(2019:2026, "-01-01"),
+  paste0(2019:2026, "-07-04"),
+  paste0(2019:2026, "-12-25")
+))
+
+observed_holidays <- fixed_holidays + ifelse(
+  format(fixed_holidays, "%u") == "6", -1,
+  ifelse(format(fixed_holidays, "%u") == "7", 1, 0)
+)
+
+data$holiday <- as.integer(
+  data$local_date %in% c(fixed_holidays, observed_holidays) |
+  (data$month == 5 & data$dow == 1 & data$day >= 25) |
+  (data$month == 9 & data$dow == 1 & data$day <= 7) |
+  (data$month == 11 & data$dow == 4 & data$day >= 22 & data$day <= 28)
+)
+
+head(data[, c("local_time", "dow", "weekend", "holiday")])
+
+table(data$holiday)
+
+table(data$year, data$holiday)
+```
+
+## 3.5 Final Data Cleaning
+
+```{r final-data-cleaning}
+model_columns <- c(
+  "utc_time", "local_time", "local_date",
+  "demand", "iso_forecast",
+  "year", "month", "hour", "dow", "weekend", "holiday",
+  "temp", "dew_point", "cloud_cover", "wind_speed", "solar",
+  "hdd", "cdd", "lag_48", "lag_168"
+)
+
+model_data <- data[, model_columns]
+
+model_data <- model_data[complete.cases(model_data), ]
+
+rownames(model_data) <- NULL
+
+dim(model_data)
+
+colSums(is.na(model_data))
+
+table(model_data$year)
+
+sum(model_data$demand <= 0)
+```
+
+# 4. Data Splitting
+
+```{r data-splitting}
+train_data <- subset(model_data, year <= 2022)
+
+validation_data <- subset(model_data, year == 2023)
+
+full_train_data <- subset(model_data, year <= 2023)
+
+test_data <- subset(model_data, year >= 2024)
+
+split_summary <- data.frame(
+  Dataset = c("Training", "Validation", "Full Training", "Testing"),
+  Period = c("2019-2022", "2023", "2019-2023", "2024-2025"),
+  Observations = c(
+    nrow(train_data),
+    nrow(validation_data),
+    nrow(full_train_data),
+    nrow(test_data)
+  )
+)
+
+split_summary
+
+max(train_data$local_time) < min(validation_data$local_time)
+
+max(full_train_data$local_time) < min(test_data$local_time)
+```
+
+# 5. Basic Linear Regression
+
+## 5.1 Model Training
+
+```{r basic-linear-regression}
+model_basic <- lm(
+  demand ~ factor(hour) + factor(month) + factor(dow) +
+    holiday + hdd + cdd + dew_point + cloud_cover +
+    wind_speed + solar + lag_48 + lag_168,
+  data = train_data
+)
+
+summary(model_basic)
+```
+
+## 5.2 Validation Predictions
+
+```{r basic-prediction}
+validation_data$pred_basic <- predict(
+  model_basic,
+  newdata = validation_data
+)
+
+head(validation_data[, c(
+  "local_time", "demand", "iso_forecast", "pred_basic"
+)])
+```
+
+## 5.3 Model Evaluation
+
+```{r basic-evaluation}
+evaluate_model <- function(actual, predicted) {
+  data.frame(
+    MAPE = mean(abs((actual - predicted) / actual)) * 100,
+    MAE = mean(abs(actual - predicted)),
+    RMSE = sqrt(mean((actual - predicted)^2))
+  )
+}
+
+basic_metrics <- evaluate_model(
+  validation_data$demand,
+  validation_data$pred_basic
+)
+
+iso_metrics <- evaluate_model(
+  validation_data$demand,
+  validation_data$iso_forecast
+)
+
+naive_metrics <- evaluate_model(
+  validation_data$demand,
+  validation_data$lag_168
+)
+
+validation_metrics <- rbind(
+  "Linear Regression" = basic_metrics,
+  "ISO Forecast" = iso_metrics,
+  "Seasonal Naive" = naive_metrics
+)
+
+round(validation_metrics, 3)
+```
+
+# 6. Model Improvement
+
+## 6.1 Spline Regression
+
+```{r spline-regression}
+library(splines)
+
+model_spline <- lm(
+  demand ~ factor(hour) * ns(temp, df = 4) +
+    factor(month) + factor(dow) + holiday +
+    dew_point + cloud_cover + wind_speed + solar +
+    lag_48 + lag_168,
+  data = train_data
+)
+
+summary(model_spline)$r.squared
+summary(model_spline)$adj.r.squared
+```
+
+```{r spline-prediction}
+validation_data$pred_spline <- predict(
+  model_spline,
+  newdata = validation_data
+)
+
+stopifnot(
+  length(validation_data$pred_spline) == nrow(validation_data),
+  all(is.finite(validation_data$pred_spline))
+)
+
+spline_metrics <- evaluate_model(
+  validation_data$demand,
+  validation_data$pred_spline
+)
+
+validation_metrics <- rbind(
+  "Basic Linear Regression" = basic_metrics,
+  "Spline Regression" = spline_metrics,
+  "ISO Forecast" = iso_metrics,
+  "Seasonal Naive" = naive_metrics
+)
+
+round(validation_metrics, 3)
+```
+
+## 6.2 Enhanced Linear Regression
+
+```{r enhanced-regression}
+model_enhanced <- lm(
+  demand ~ factor(hour) * ns(temp, df = 4) +
+    factor(month) + factor(dow) + holiday +
+    dew_point + cloud_cover + wind_speed +
+    solar * I(year - 2019) +
+    solar:I(as.integer(hour >= 9 & hour <= 16)) +
+    lag_48 + lag_168,
+  data = train_data
+)
+
+summary(model_enhanced)$r.squared
+summary(model_enhanced)$adj.r.squared
+
+sum(is.na(coef(model_enhanced)))
+```
+
+```{r enhanced-prediction}
+validation_data$pred_enhanced <- predict(
+  model_enhanced,
+  newdata = validation_data
+)
+
+stopifnot(
+  length(validation_data$pred_enhanced) == nrow(validation_data),
+  all(is.finite(validation_data$pred_enhanced))
+)
+
+enhanced_metrics <- evaluate_model(
+  validation_data$demand,
+  validation_data$pred_enhanced
+)
+
+validation_metrics <- rbind(
+  "Basic Linear Regression" = basic_metrics,
+  "Spline Regression" = spline_metrics,
+  "Enhanced Linear Regression" = enhanced_metrics,
+  "ISO Forecast" = iso_metrics,
+  "Seasonal Naive" = naive_metrics
+)
+
+round(validation_metrics, 3)
+```
+
+## 6.3 Hyperparameter Tuning
+
+```{r hyperparameter-tuning}
+df_values <- 3:7
+
+tuning_results <- do.call(rbind, lapply(df_values, function(k) {
+  model_formula <- as.formula(sprintf(
+    paste(
+      "demand ~ factor(hour) * ns(temp, df = %d) +",
+      "factor(month) + factor(dow) + holiday +",
+      "dew_point + cloud_cover + wind_speed +",
+      "solar * I(year - 2019) +",
+      "solar:I(as.integer(hour >= 9 & hour <= 16)) +",
+      "lag_48 + lag_168"
+    ),
+    k
+  ))
+
+  model <- lm(model_formula, data = train_data)
+
+  predicted <- predict(model, newdata = validation_data)
+
+  stopifnot(
+    !anyNA(coef(model)),
+    length(predicted) == nrow(validation_data),
+    all(is.finite(predicted))
+  )
+
+  data.frame(
+    DF = k,
+    evaluate_model(validation_data$demand, predicted)
+  )
+}))
+
+round(tuning_results, 3)
+```
+
+```{r best-parameter}
+best_df <- tuning_results$DF[which.min(tuning_results$MAPE)]
+
+best_df
+
+tuning_results[which.min(tuning_results$MAPE), ]
+```
+
+# 7. Final Model Training and Testing
+
+## 7.1 Final Model Training
+
+```{r final-model-training}
+final_formula <- as.formula(sprintf(
+  paste(
+    "demand ~ factor(hour) * ns(temp, df = %d) +",
+    "factor(month) + factor(dow) + holiday +",
+    "dew_point + cloud_cover + wind_speed +",
+    "solar * I(year - 2019) +",
+    "solar:I(as.integer(hour >= 9 & hour <= 16)) +",
+    "lag_48 + lag_168"
+  ),
+  best_df
+))
+
+model_final <- lm(
+  final_formula,
+  data = full_train_data
+)
+
+summary(model_final)$r.squared
+summary(model_final)$adj.r.squared
+
+nobs(model_final)
+
+sum(is.na(coef(model_final)))
+```
+
+## 7.2 Test Set Predictions
+
+```{r final-predictions}
+test_data$pred_final <- predict(
+  model_final,
+  newdata = test_data
+)
+
+stopifnot(
+  length(test_data$pred_final) == nrow(test_data),
+  all(is.finite(test_data$pred_final))
+)
+
+head(test_data[, c(
+  "local_time", "demand", "iso_forecast", "pred_final"
+)])
+```
+
+## 7.3 Test Set Evaluation
+
+```{r final-evaluation}
+final_metrics <- evaluate_model(
+  test_data$demand,
+  test_data$pred_final
+)
+
+iso_test_metrics <- evaluate_model(
+  test_data$demand,
+  test_data$iso_forecast
+)
+
+naive_test_metrics <- evaluate_model(
+  test_data$demand,
+  test_data$lag_168
+)
+
+test_metrics <- rbind(
+  "Linear Regression" = final_metrics,
+  "ISO Forecast" = iso_test_metrics,
+  "Seasonal Naive" = naive_test_metrics
+)
+
+round(test_metrics, 3)
+```
+
+# 8. Visualization
+
+## 8.1 Actual vs. Predicted Electricity Demand
+
+
+```{r peak-week-forecast, fig.width=12, fig.height=5}
+peak_week <- subset(
+  test_data,
+  local_date >= as.Date("2025-06-21") &
+    local_date < as.Date("2025-06-28")
+)
+
+plot(
+  peak_week$local_time,
+  peak_week$demand,
+  type = "l",
+  col = "black",
+  lwd = 2,
+  xaxt = "n",
+  ylim = range(
+    peak_week$demand,
+    peak_week$iso_forecast,
+    peak_week$pred_final
+  ),
+  xlab = "Date",
+  ylab = "Electricity Demand (MW)",
+  main = "Electricity Demand Forecasts During the Peak Week of June 2025"
+)
+
+date_ticks <- as.POSIXct(
+  paste0("2025-06-", 21:27, " 00:00:00"),
+  tz = "America/New_York"
+)
+
+axis(
+  1,
+  at = date_ticks,
+  labels = paste("Jun", 21:27)
+)
+
+grid()
+
+lines(
+  peak_week$local_time,
+  peak_week$iso_forecast,
+  col = "tomato",
+  lwd = 2,
+  lty = 2
+)
+
+lines(
+  peak_week$local_time,
+  peak_week$pred_final,
+  col = "seagreen",
+  lwd = 2,
+  lty = 2
+)
+
+legend(
+  "topleft",
+  legend = c("Actual", "ISO Forecast", "Linear Regression"),
+  col = c("black", "tomato", "seagreen"),
+  lty = c(1, 2, 2),
+  lwd = 2,
+  bty = "n"
+)
+```
+
+
+```{r peak-week-evaluation}
+nrow(peak_week)
+
+peak_week_metrics <- rbind(
+  "Linear Regression" = evaluate_model(
+    peak_week$demand,
+    peak_week$pred_final
+  ),
+  "ISO Forecast" = evaluate_model(
+    peak_week$demand,
+    peak_week$iso_forecast
+  )
+)
+
+round(peak_week_metrics, 3)
+```
+
+## 8.2 Forecast Error by Hour of Day
+
+```{r hourly-error-calculation}
+test_data$ape_linear <- abs(
+  (test_data$demand - test_data$pred_final) /
+    test_data$demand
+) * 100
+
+test_data$ape_iso <- abs(
+  (test_data$demand - test_data$iso_forecast) /
+    test_data$demand
+) * 100
+
+hourly_error <- aggregate(
+  cbind(ape_linear, ape_iso) ~ hour,
+  data = test_data,
+  FUN = mean
+)
+
+names(hourly_error) <- c(
+  "Hour", "Linear_Regression", "ISO_Forecast"
+)
+
+round(hourly_error, 3)
+```
+
+```{r hourly-error-plot, fig.width=10, fig.height=5}
+plot(
+  hourly_error$Hour,
+  hourly_error$Linear_Regression,
+  type = "o",
+  col = "seagreen",
+  pch = 16,
+  lwd = 2,
+  xaxt = "n",
+  ylim = c(0, max(
+    hourly_error$Linear_Regression,
+    hourly_error$ISO_Forecast
+  ) * 1.1),
+  xlab = "Hour of Day (Local Time)",
+  ylab = "MAPE (%)",
+  main = "Forecast Error by Hour of Day (2024-2025)"
+)
+
+axis(1, at = 0:23)
+
+grid()
+
+lines(
+  hourly_error$Hour,
+  hourly_error$ISO_Forecast,
+  type = "o",
+  col = "tomato",
+  pch = 16,
+  lwd = 2
+)
+
+legend(
+  "topright",
+  legend = c("Linear Regression", "ISO Forecast"),
+  col = c("seagreen", "tomato"),
+  lty = 1,
+  pch = 16,
+  lwd = 2,
+  bty = "n"
+)
+```
+
+```{r hourly-error-analysis}
+hourly_error[which.min(hourly_error$Linear_Regression), ]
+
+hourly_error[which.max(hourly_error$Linear_Regression), ]
+
+subset(
+  hourly_error,
+  Linear_Regression < ISO_Forecast
+)
+```
+
+## 8.3 Forecast Error by Month
+
+```{r monthly-error-calculation}
+monthly_error <- aggregate(
+  cbind(ape_linear, ape_iso) ~ month,
+  data = test_data,
+  FUN = mean
+)
+
+names(monthly_error) <- c(
+  "Month", "Linear_Regression", "ISO_Forecast"
+)
+
+round(monthly_error, 3)
+```
+
+```{r monthly-error-plot, fig.width=10, fig.height=5}
+plot(
+  monthly_error$Month,
+  monthly_error$Linear_Regression,
+  type = "o",
+  col = "seagreen",
+  pch = 16,
+  lwd = 2,
+  xaxt = "n",
+  ylim = c(0, max(
+    monthly_error$Linear_Regression,
+    monthly_error$ISO_Forecast
+  ) * 1.2),
+  xlab = "Month",
+  ylab = "MAPE (%)",
+  main = "Forecast Error by Month (2024-2025)"
+)
+
+axis(1, at = 1:12, labels = month.abb)
+
+grid()
+
+lines(
+  monthly_error$Month,
+  monthly_error$ISO_Forecast,
+  type = "o",
+  col = "tomato",
+  pch = 16,
+  lwd = 2
+)
+
+legend(
+  "topright",
+  legend = c("Linear Regression", "ISO Forecast"),
+  col = c("seagreen", "tomato"),
+  lty = 1,
+  pch = 16,
+  lwd = 2,
+  bty = "n"
+)
+```
+
+```{r monthly-error-analysis}
+monthly_error[which.min(monthly_error$Linear_Regression), ]
+
+monthly_error[which.max(monthly_error$Linear_Regression), ]
+
+subset(
+  monthly_error,
+  Linear_Regression < ISO_Forecast
+)
+```
+
+## 8.4 Model Development Comparison
+
+```{r model-development-comparison}
+development_metrics <- data.frame(
+  Model = c("Basic", "Spline", "Enhanced", "Tuned"),
+  MAPE = c(
+    basic_metrics$MAPE,
+    spline_metrics$MAPE,
+    enhanced_metrics$MAPE,
+    tuning_results$MAPE[which.min(tuning_results$MAPE)]
+  ),
+  MAE = c(
+    basic_metrics$MAE,
+    spline_metrics$MAE,
+    enhanced_metrics$MAE,
+    tuning_results$MAE[which.min(tuning_results$MAPE)]
+  ),
+  RMSE = c(
+    basic_metrics$RMSE,
+    spline_metrics$RMSE,
+    enhanced_metrics$RMSE,
+    tuning_results$RMSE[which.min(tuning_results$MAPE)]
+  )
+)
+
+development_metrics
+```
+
+```{r model-development-plot, fig.width=10, fig.height=5}
+bar_positions <- barplot(
+  development_metrics$MAPE,
+  names.arg = development_metrics$Model,
+  col = c("lightsteelblue", "steelblue3", "steelblue", "seagreen"),
+  border = NA,
+  ylim = c(0, 6.5),
+  xlab = "Model",
+  ylab = "MAPE (%)",
+  main = "Linear Regression Model Development (2023 Validation Set)"
+)
+
+text(
+  bar_positions,
+  development_metrics$MAPE,
+  labels = sprintf("%.3f%%", development_metrics$MAPE),
+  pos = 3
+)
+
+abline(
+  h = iso_metrics$MAPE,
+  col = "tomato",
+  lty = 2,
+  lwd = 2
+)
+
+legend(
+  "topright",
+  legend = "ISO Forecast",
+  col = "tomato",
+  lty = 2,
+  lwd = 2,
+  bty = "n"
+)
+```
+
+```{r model-improvement-summary}
+improvement <- (
+  1 - development_metrics[4, 2:4] /
+    development_metrics[1, 2:4]
+) * 100
+
+round(improvement, 3)
+```
+
+# 9. Exporting Results
+
+## 9.1 Export Prediction Data
+
+```{r export-results}
+dir.create("results", showWarnings = FALSE)
+
+linear_predictions <- data.frame(
+  utc_time = format(
+    test_data$utc_time,
+    "%Y-%m-%dT%H:%M:%SZ",
+    tz = "UTC"
+  ),
+  local_time = format(
+    test_data$local_time,
+    "%Y-%m-%d %H:%M:%S%z",
+    tz = "America/New_York"
+  ),
+  demand = test_data$demand,
+  iso_forecast = test_data$iso_forecast,
+  linear_forecast = test_data$pred_final,
+  seasonal_naive = test_data$lag_168
+)
+
+write.csv(
+  linear_predictions,
+  "results/linear_predictions.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  data.frame(Model = rownames(test_metrics), test_metrics),
+  "results/test_metrics.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  development_metrics,
+  "results/development_metrics.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  tuning_results,
+  "results/tuning_results.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  hourly_error,
+  "results/hourly_error.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  monthly_error,
+  "results/monthly_error.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  data.frame(Model = rownames(peak_week_metrics), peak_week_metrics),
+  "results/peak_week_metrics.csv",
+  row.names = FALSE
+)
+```
+
+```{r export-verification}
+list.files("results")
+
+exported_predictions <- read.csv(
+  "results/linear_predictions.csv"
+)
+
+dim(exported_predictions)
+
+head(exported_predictions)
+
+sum(is.na(exported_predictions))
+
+sum(duplicated(exported_predictions$utc_time))
+```
+
+# 10. Supplementary Evaluation Using Forecasted Weather
+
+## 10.1 Loading and Inspecting Forecast Weather Data
+
+```{r forecast-data-loading}
+forecast_data <- shared_data
+
+dim(forecast_data)
+names(forecast_data)
+head(forecast_data)
+colSums(is.na(forecast_data))
+```
+
+## 10.2 Data Consistency and Timestamp Verification
+
+```{r forecast-data-verification}
+stopifnot(all(c(
+  "temp_fc", "dew_point_fc", "cloud_cover_fc", "wind_speed_fc"
+) %in% names(forecast_data)))
+
+forecast_data$utc_time <- as.POSIXct(
+  forecast_data$utc_time,
+  format = "%Y-%m-%dT%H:%M:%SZ",
+  tz = "UTC"
+)
+
+sum(is.na(forecast_data$utc_time))
+sum(duplicated(forecast_data$utc_time))
+
+range(forecast_data$utc_time)
+
+table(diff(as.numeric(forecast_data$utc_time)))
+
+forecast_columns <- c(
+  "temp_fc",
+  "dew_point_fc",
+  "cloud_cover_fc",
+  "wind_speed_fc"
+)
+
+summary(forecast_data[, forecast_columns])
+
+sapply(forecast_data[, forecast_columns],
+       function(x) sum(!is.finite(x)))
+```
+
+## 10.3 Supplementary Dataset Construction
+
+```{r supplementary-data-construction}
+weather_columns <- c(
+  "temp",
+  "dew_point",
+  "cloud_cover",
+  "wind_speed"
+)
+
+supp_columns <- c(
+  "utc_time",
+  "local_time",
+  "demand",
+  "iso_forecast",
+  "year",
+  "month",
+  "hour",
+  "dow",
+  "holiday",
+  "temp",
+  "dew_point",
+  "cloud_cover",
+  "wind_speed",
+  "lag_48",
+  "lag_168"
+)
+
+forecast_index <- match(
+  model_data$utc_time,
+  forecast_data$utc_time
+)
+
+stopifnot(!anyNA(forecast_index))
+stopifnot(!anyDuplicated(forecast_index))
+
+supp_observed <- model_data[, supp_columns]
+
+supp_forecast <- supp_observed
+
+supp_forecast[, weather_columns] <-
+  forecast_data[forecast_index, forecast_columns]
+
+dim(supp_observed)
+dim(supp_forecast)
+
+sum(!complete.cases(supp_observed))
+sum(!complete.cases(supp_forecast))
+
+identical(
+  supp_observed[, setdiff(supp_columns, weather_columns)],
+  supp_forecast[, setdiff(supp_columns, weather_columns)]
+)
+
+head(data.frame(
+  utc_time = supp_observed$utc_time,
+  observed_temp = supp_observed$temp,
+  forecasted_temp = supp_forecast$temp
+))
+```
+
+## 10.4 Supplementary Data Splitting
+
+```{r supplementary-data-splitting}
+supp_train_observed <- subset(supp_observed, year <= 2023)
+supp_train_forecast <- subset(supp_forecast, year <= 2023)
+
+supp_test_observed <- subset(supp_observed, year >= 2024)
+supp_test_forecast <- subset(supp_forecast, year >= 2024)
+
+dim(supp_train_observed)
+dim(supp_train_forecast)
+dim(supp_test_observed)
+dim(supp_test_forecast)
+
+stopifnot(
+  identical(supp_train_observed$utc_time,
+            supp_train_forecast$utc_time),
+  identical(supp_test_observed$utc_time,
+            supp_test_forecast$utc_time),
+  identical(supp_test_observed$utc_time,
+            test_data$utc_time),
+  identical(supp_test_observed$demand,
+            test_data$demand)
+)
+```
+
+## 10.5 Training on Observed Weather
+
+```{r supplementary-observed-model}
+supp_formula <- demand ~
+  factor(hour) * ns(temp, df = 7) +
+  factor(month) + factor(dow) + holiday +
+  dew_point + cloud_cover + wind_speed +
+  I(year - 2019) +
+  lag_48 + lag_168
+
+model_supp_observed <- lm(
+  supp_formula,
+  data = supp_train_observed
+)
+
+nobs(model_supp_observed)
+summary(model_supp_observed)$r.squared
+summary(model_supp_observed)$adj.r.squared
+
+sum(is.na(coef(model_supp_observed)))
+```
+
+## 10.6 Evaluation Using Observed and Forecasted Weather
+
+```{r supplementary-experiments-a-b}
+pred_exp_a <- predict(
+  model_supp_observed,
+  newdata = supp_test_observed
+)
+
+pred_exp_b <- predict(
+  model_supp_observed,
+  newdata = supp_test_forecast
+)
+
+stopifnot(
+  all(is.finite(pred_exp_a)),
+  all(is.finite(pred_exp_b))
+)
+
+metrics_exp_a <- evaluate_model(
+  supp_test_observed$demand,
+  pred_exp_a
+)
+
+metrics_exp_b <- evaluate_model(
+  supp_test_forecast$demand,
+  pred_exp_b
+)
+
+comparison_ab <- rbind(
+  "Original Model" = final_metrics,
+  "Experiment A" = metrics_exp_a,
+  "Experiment B" = metrics_exp_b
+)
+
+round(comparison_ab, 3)
+```
+
+## 10.7 Training on Forecasted Weather
+
+```{r supplementary-forecast-model}
+model_supp_forecast <- lm(
+  supp_formula,
+  data = supp_train_forecast
+)
+
+nobs(model_supp_forecast)
+summary(model_supp_forecast)$r.squared
+summary(model_supp_forecast)$adj.r.squared
+
+sum(is.na(coef(model_supp_forecast)))
+```
+
+## 10.8 Evaluation Using Forecasted Weather
+
+```{r supplementary-experiment-c}
+pred_exp_c <- predict(
+  model_supp_forecast,
+  newdata = supp_test_forecast
+)
+
+stopifnot(
+  length(pred_exp_c) == nrow(supp_test_forecast),
+  all(is.finite(pred_exp_c))
+)
+
+metrics_exp_c <- evaluate_model(
+  supp_test_forecast$demand,
+  pred_exp_c
+)
+
+comparison_all <- rbind(
+  "Original Model" = final_metrics,
+  "Experiment A" = metrics_exp_a,
+  "Experiment B" = metrics_exp_b,
+  "Experiment C" = metrics_exp_c,
+  "ISO Forecast" = iso_test_metrics,
+  "Seasonal Naive" = naive_test_metrics
+)
+
+round(comparison_all, 3)
+```
+
+## 10.9 Comparison of Supplementary Experiments
+
+```{r supplementary-comparison}
+supp_changes <- rbind(
+  "Removal of Solar Features" =
+    (metrics_exp_a / final_metrics - 1) * 100,
+  "Use of Forecasted Weather" =
+    (metrics_exp_b / metrics_exp_a - 1) * 100,
+  "Training on Forecasted Weather" =
+    (metrics_exp_c / metrics_exp_b - 1) * 100
+)
+
+round(supp_changes, 3)
+
+mape_difference_bc <-
+  metrics_exp_b$MAPE - metrics_exp_c$MAPE
+
+round(mape_difference_bc, 3)
+```
+
+## 10.10 Visualization of Supplementary Experiments
+
+```{r supplementary-comparison-plot, fig.width=10, fig.height=6}
+supp_mape <- c(
+  final_metrics$MAPE,
+  metrics_exp_a$MAPE,
+  metrics_exp_b$MAPE,
+  metrics_exp_c$MAPE
+)
+
+old_par <- par(mar = c(8, 5, 5, 2))
+
+supp_bars <- barplot(
+  supp_mape,
+  axisnames = FALSE,
+  col = c("steelblue", "gray65", "orange", "seagreen3"),
+  border = NA,
+  ylim = c(0, max(supp_mape) * 1.25),
+  main = "Impact of Weather Inputs on Forecasting Performance",
+  ylab = "MAPE (%)"
+)
+
+mtext(
+  c("Original", "Experiment A",
+    "Experiment B", "Experiment C"),
+  side = 1,
+  at = supp_bars,
+  line = 1,
+  cex = 0.9,
+  font = 2
+)
+
+mtext(
+  c("Obs to Obs", "Obs to Obs",
+    "Obs to Fcst", "Fcst to Fcst"),
+  side = 1,
+  at = supp_bars,
+  line = 2.2,
+  cex = 0.85
+)
+
+mtext(
+  c("With Solar", "No Solar", "No Solar", "No Solar"),
+  side = 1,
+  at = supp_bars,
+  line = 3.4,
+  cex = 0.85
+)
+
+mtext(
+  "Training to Testing: Obs = Observed, Fcst = Forecasted",
+  side = 1,
+  line = 5.5,
+  cex = 0.8
+)
+
+mtext(
+  "2024-2025 Test Set",
+  side = 3,
+  line = 0.5,
+  cex = 0.9
+)
+
+text(
+  x = supp_bars,
+  y = supp_mape,
+  labels = sprintf("%.3f%%", supp_mape),
+  pos = 3,
+  cex = 1
+)
+
+abline(
+  h = iso_test_metrics$MAPE,
+  col = "tomato",
+  lty = 2,
+  lwd = 2
+)
+
+legend(
+  "topright",
+  legend = sprintf(
+    "ISO Forecast: %.3f%%",
+    iso_test_metrics$MAPE
+  ),
+  col = "tomato",
+  lty = 2,
+  lwd = 2,
+  bty = "n",
+  cex = 0.85
+)
+
+par(old_par)
+```
+
+## 10.11 Exporting Supplementary Results
+
+```{r supplementary-results-export}
+supplementary_metrics <- data.frame(
+  Model = rownames(comparison_all),
+  comparison_all,
+  row.names = NULL
+)
+
+supplementary_changes <- data.frame(
+  Comparison = rownames(supp_changes),
+  supp_changes,
+  row.names = NULL
+)
+
+supplementary_predictions <- data.frame(
+  utc_time = format(
+    supp_test_observed$utc_time,
+    "%Y-%m-%dT%H:%M:%SZ",
+    tz = "UTC"
+  ),
+  local_time = format(
+    supp_test_observed$local_time,
+    "%Y-%m-%d %H:%M:%S%z",
+    tz = "America/New_York"
+  ),
+  demand = supp_test_observed$demand,
+  iso_forecast = supp_test_observed$iso_forecast,
+  seasonal_naive = supp_test_observed$lag_168,
+  original_model = test_data$pred_final,
+  experiment_a = pred_exp_a,
+  experiment_b = pred_exp_b,
+  experiment_c = pred_exp_c
+)
+
+write.csv(
+  supplementary_metrics,
+  "results/supplementary_metrics.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  supplementary_changes,
+  "results/supplementary_changes.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  supplementary_predictions,
+  "results/supplementary_predictions.csv",
+  row.names = FALSE
+)
+```
+
+## 10.12 Supplementary Export Verification
+
+```{r supplementary-export-verification}
+list.files("results")
+
+dim(supplementary_metrics)
+dim(supplementary_changes)
+dim(supplementary_predictions)
+
+colSums(is.na(supplementary_predictions))
+
+sum(duplicated(supplementary_predictions$utc_time))
+
+head(supplementary_predictions)
+```
