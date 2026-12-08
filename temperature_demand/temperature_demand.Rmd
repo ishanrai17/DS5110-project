@@ -1,0 +1,133 @@
+---
+title: "Temperature vs. Demand in New England"
+author: "Chih Fan Chen"
+date: "`r Sys.Date()`"
+geometry: margin=1in
+output:
+  pdf_document: default
+  html_document:
+    code_folding: hide
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.width = 6.5,
+                      fig.height = 4, fig.align = "center",
+                      dev.args = list(pdf = list(encoding = "WinAnsi.enc")))
+library(tidyverse)
+mw <- \(x) scales::comma(round(x))   # e.g. 11,115
+r2 <- \(x) sprintf("%.2f", x)         # e.g. 0.10
+```
+
+ISO New England hourly demand (EIA-930) with load-weighted temperature (Open-Meteo),
+2019–2025, averaged to one row per day. Days are grouped into temperature bins, and each bin
+shows the mean demand with a 95% confidence interval (mean +/- 1.96 standard errors). No model
+is fitted: this part only describes how demand changes with temperature.
+
+```{r data}
+daily <- read_csv("../data/isne_hourly.csv") |>
+  filter(between(demand, 5000, 30000), !is.na(temp)) |>
+  mutate(date = as_date(with_tz(utc_time - hours(1), "America/New_York"))) |>  # EIA stamps hour end
+  filter(between(year(date), 2019, 2025)) |>
+  summarise(n_hours = n(), dem_mean = mean(demand), temp = mean(temp), .by = date) |>
+  filter(n_hours >= 23) |>          # drops Dec 31, 2025 (weather data end 6 hours early)
+  mutate(year = year(date))
+```
+
+```{r u-shape}
+# 2 °F bins: mean demand with a 95% confidence interval (bins with at least 10 days)
+bins <- daily |>
+  mutate(bin = floor(temp / 2) * 2 + 1) |>      # bin midpoint, e.g. 57 = [56, 58)
+  summarise(n = n(), mean = mean(dem_mean), se = sd(dem_mean) / sqrt(n), .by = bin) |>
+  filter(n >= 10) |>
+  mutate(lower = mean - 1.96 * se, upper = mean + 1.96 * se)
+
+lowest <- filter(bins, mean == min(mean))
+coldest <- bins |> filter(n >= 20) |> filter(bin == min(bin))   # coldest bin with 20+ days
+hottest <- bins |> filter(n >= 20) |> filter(bin == max(bin))   # hottest bin with 20+ days
+range_of <- \(b) paste0(b$bin - 1, "–", b$bin + 1, " °F")
+
+cors <- c(all = cor(daily$temp, daily$dem_mean),
+          below = with(filter(daily, temp < 57), cor(temp, dem_mean)),
+          above = with(filter(daily, temp >= 57), cor(temp, dem_mean)))
+top20 <- slice_max(daily, dem_mean, n = 20)
+
+ggplot() +
+  geom_point(data = daily, aes(x = temp, y = dem_mean),
+             color = "grey65", alpha = 0.25, size = 0.7) +
+  geom_line(data = bins, aes(x = bin, y = mean), linewidth = 0.4) +
+  geom_pointrange(data = bins, aes(x = bin, y = mean, ymin = lower, ymax = upper),
+                  size = 0.12, linewidth = 0.4) +
+  annotate("text", x = lowest$bin, y = lowest$mean - 1300, size = 3.2,
+           label = paste0("Lowest: ", lowest$bin - 1, "-", lowest$bin + 1, " °F\n",
+                          mw(lowest$mean), " MW")) +
+  scale_x_continuous(breaks = seq(0, 90, 10)) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Electricity demand vs. temperature in New England",
+       x = "Daily mean temperature (°F)", y = "Daily mean demand (MW)") +
+  theme_minimal()
+```
+
+Grey dots are days and black points are the 2 °F bin means. Demand is lowest at
+`r range_of(lowest)` (`r mw(lowest$mean)` MW) and rises on both sides, but faster on the hot
+side: the coldest bin (`r range_of(coldest)`) is `r lowest$bin - coldest$bin` °F colder and has
+`r mw(coldest$mean - lowest$mean)` MW more demand, while the hottest bin (`r range_of(hottest)`)
+is only `r hottest$bin - lowest$bin` °F warmer and has `r mw(hottest$mean - lowest$mean)` MW
+more. The correlation over all days is only `r r2(cors[["all"]])`, but it is
+`r r2(cors[["below"]])` below 57 °F and `r r2(cors[["above"]])` above. All 20
+highest-demand days were hot days (`r round(min(top20$temp), 1)`–`r round(max(top20$temp), 1)` °F).
+
+```{r by-year}
+# 5 °F bins grouped into cold, mild, and hot days (only bins with 10+ days in every year)
+daily <- daily |>
+  mutate(bin5 = floor(temp / 5) * 5 + 2.5,      # bin midpoint, e.g. 57.5 = [55, 60)
+         group = case_when(bin5 %in% c(27.5, 32.5)     ~ "Cold days (25-35 °F)",
+                           bin5 >= 42.5 & bin5 <= 72.5 ~ "Mild days (40-75 °F)",
+                           bin5 == 77.5                ~ "Hot days (75-80 °F)"))
+
+# Mean of each bin in each year, then the average of the bin means in each group
+trend <- daily |>
+  filter(!is.na(group)) |>
+  summarise(mean = mean(dem_mean), se = sd(dem_mean) / sqrt(n()), .by = c(year, group, bin5)) |>
+  summarise(mean = mean(mean), se = sqrt(sum(se^2)) / n(), .by = c(year, group)) |>
+  mutate(lower = mean - 1.96 * se, upper = mean + 1.96 * se)
+
+trend |>
+  filter(group != "Hot days (75-80 °F)") |>
+  ggplot(aes(x = year, y = mean, color = group)) +
+  geom_line(linewidth = 0.8) +
+  geom_pointrange(aes(ymin = lower, ymax = upper), size = 0.25, linewidth = 0.5) +
+  scale_color_manual(values = c("Cold days (25-35 °F)" = "#2a78d6",
+                                "Mild days (40-75 °F)" = "grey25")) +
+  scale_x_continuous(breaks = 2019:2025) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Demand at the same temperature, 2019-2025",
+       x = "Year", y = "Daily mean demand (MW)", color = NULL) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+mild <- filter(trend, group == "Mild days (40-75 °F)")
+group_temp <- daily |>
+  filter(group %in% c("Cold days (25-35 °F)", "Mild days (40-75 °F)")) |>
+  summarise(temp = mean(temp), .by = c(year, group)) |>
+  summarise(low = min(temp), high = max(temp), .by = group)
+temp_range <- \(g) with(filter(group_temp, group == g),
+                        sprintf("%.1f–%.1f °F", low, high))
+```
+
+Each point averages the 5 °F bin means in a group, with a 95% confidence interval. On mild
+days, demand fell from `r mw(mild$mean[mild$year == 2019])` MW in 2019 to
+`r mw(mild$mean[mild$year == 2025])` MW in 2025, while cold days show no clear direction. The
+average temperature inside each group stays about the same every year (mild days:
+`r temp_range("Mild days (40-75 °F)")`; cold days: `r temp_range("Cold days (25-35 °F)")`), so
+the drop on mild days is not explained by different temperatures. Hot days are in the table
+only, since that group has just one bin.
+
+```{r table}
+trend |>
+  select(Year = year, group, mean) |>
+  mutate(Year = as.character(Year)) |>
+  pivot_wider(names_from = group, values_from = mean) |>
+  select(Year, `Cold days (25-35 °F)`, `Mild days (40-75 °F)`, `Hot days (75-80 °F)`) |>
+  knitr::kable(digits = 0, format.args = list(big.mark = ","), booktabs = TRUE,
+               caption = "Daily mean demand (MW) at the same temperature")
+```
