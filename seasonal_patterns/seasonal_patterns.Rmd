@@ -1,0 +1,270 @@
+---
+title: "Electricity Demand in New England"
+subtitle: "Seasonal and weekly patterns in daily peak demand, 2019–2025"
+author: "Ayaulym"
+output: pdf_document
+geometry: "top=0.65in,bottom=0.7in,left=0.85in,right=0.85in"
+urlcolor: blue
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 6.7, fig.height = 3.3)
+library(dplyr)
+library(readr)
+library(ggplot2)
+library(lubridate)
+theme_set(
+  theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major.x = element_blank(),
+          plot.title = element_text(face = "bold", size = 12.5),
+          plot.subtitle = element_text(color = "grey35", margin = margin(b = 8)),
+          plot.title.position = "plot",
+          axis.text = element_text(color = "grey30"),
+          legend.position = "none")
+)
+summer_red <- "#d7301f"
+main_blue  <- "#2a78d6"
+weekend_orange <- "#eb6834"
+```
+
+```{r prepare, include=FALSE}
+# Shared project dataset, built by data_processing.R (run from the project folder)
+local_zone <- "America/New_York"
+hourly <- read_csv("../data/isne_hourly.csv", show_col_types = FALSE) %>%
+  select(utc_time, demand) %>%
+  mutate(
+    interval_start = as_datetime(utc_time, tz = "UTC") - hours(1),   # EIA stamps hour end
+    local_time = with_tz(interval_start, local_zone),
+    date = as.Date(local_time, tz = local_zone)
+  ) %>%
+  filter(date >= as.Date("2019-01-01"), date <= as.Date("2025-12-31"))
+
+stopifnot(!anyNA(hourly$interval_start),
+          !anyDuplicated(hourly$interval_start),
+          all(minute(hourly$interval_start) == 0),
+          all(second(hourly$interval_start) == 0))
+
+daily <- hourly %>%
+  group_by(date) %>%
+  summarise(
+    hours_recorded = n(),
+    missing_demand = sum(!is.finite(demand)),
+    peak_mw = if (missing_demand == 0) max(demand) else NA_real_,
+    .groups = "drop"
+  )
+
+dates <- tibble(date = seq(as.Date("2019-01-01"),
+                           as.Date("2025-12-31"), by = "day"))
+local_midnight <- function(x) {
+  as.POSIXct(format(x, "%Y-%m-%d"), format = "%Y-%m-%d", tz = local_zone)
+}
+daily <- dates %>%
+  left_join(daily, by = "date") %>%
+  mutate(
+    expected_hours = as.numeric(difftime(
+      local_midnight(date + 1), local_midnight(date), units = "hours"
+    )),
+    hours_recorded = coalesce(hours_recorded, 0L),
+    complete = hours_recorded == expected_hours & !is.na(peak_mw)
+  )
+
+# Same holiday list as the team's XGBoost model (xgboost/xgboost_vs_baseline.Rmd)
+holiday_funs <- c("USNewYearsDay", "USMLKingsBirthday", "USWashingtonsBirthday",
+                  "USMemorialDay", "USIndependenceDay", "USLaborDay", "USColumbusDay",
+                  "USVeteransDay", "USThanksgivingDay", "USChristmasDay")
+holidays <- do.call(c, lapply(holiday_funs, function(f) {
+  as.Date(getExportedValue("timeDate", f)(2019:2025))
+}))
+# Day after Thanksgiving and Christmas Eve also behave like holidays
+holidays <- c(holidays,
+              holidays[month(holidays) == 11 & day(holidays) > 21] + 1,
+              as.Date(paste0(2019:2025, "-12-24")))
+```
+
+```{r analysis, include=FALSE}
+set.seed(5110)
+B <- 2000
+fmt <- function(x) format(round(x), big.mark = ",")
+pct <- function(x) paste0(round(100 * x), "%")
+and_list <- function(x) paste(x, collapse = " and ")
+
+peaks <- daily %>%
+  filter(complete) %>%
+  mutate(
+    year = year(date),
+    month = month(date),
+    day_type = factor(if_else(wday(date, week_start = 1) >= 6 | date %in% holidays,
+                              "Weekend/holiday", "Weekday"),
+                      levels = c("Weekday", "Weekend/holiday"))
+  )
+
+s_days <- if (nrow(peaks) == nrow(daily)) {
+  paste0("The dataset has no missing hours, so all ", fmt(nrow(daily)), " days were used.")
+} else {
+  paste0("I only kept days with all of their hours (usually 24, but 23 or 25 on daylight saving days) and no missing values, which left ",
+         fmt(nrow(peaks)), " of ", fmt(nrow(daily)), " days.")
+}
+
+# ---- Seasonal pattern: monthly medians, bootstrap over years ----
+monthly <- peaks %>%
+  group_by(year, month) %>%
+  summarise(median_peak_mw = median(peak_mw), .groups = "drop")
+
+mat <- tapply(monthly$median_peak_mw, list(monthly$year, monthly$month), mean)
+boot_means <- replicate(B, {
+  idx <- sample(nrow(mat), replace = TRUE)
+  colMeans(mat[idx, , drop = FALSE], na.rm = TRUE)
+})
+month_ci <- tibble(
+  month    = as.integer(colnames(mat)),
+  estimate = colMeans(mat, na.rm = TRUE),
+  lower    = apply(boot_means, 1, quantile, 0.025),
+  upper    = apply(boot_means, 1, quantile, 0.975)
+)
+top_avg <- month_ci %>% slice_max(estimate, n = 1, with_ties = FALSE)
+low_avg <- month_ci %>% slice_min(estimate, n = 1, with_ties = FALSE)
+
+top_month <- monthly %>%
+  group_by(year) %>%
+  slice_max(median_peak_mw, n = 1, with_ties = FALSE) %>%
+  ungroup()
+n_summer_top <- sum(top_month$month %in% 7:8)
+n_years <- nrow(top_month)
+aug_years <- top_month$year[top_month$month == 8]
+s_aug <- if (length(aug_years) > 0) {
+  paste0(" August was the top month in ", and_list(aug_years), ".")
+} else ""
+
+# Does the interval of July or August overlap with any month outside summer?
+summ  <- month_ci %>% filter(month %in% 7:8)
+other <- month_ci %>% filter(!month %in% 7:8)
+overlaps <- lapply(summ$lower, function(lo) other$month[other$upper >= lo])
+clear <- month.name[summ$month[lengths(overlaps) == 0]]
+s_ci <- if (all(lengths(overlaps) == 0)) {
+  "The confidence intervals for July and August are completely above every month outside summer, so this is not just because of one or two hot years."
+} else {
+  parts <- sapply(which(lengths(overlaps) > 0), function(i) {
+    paste0(month.name[summ$month[i]], "'s interval overlaps with ",
+           and_list(month.name[overlaps[[i]]]))
+  })
+  paste0(if (length(clear) > 0) paste0(and_list(clear),
+                                        "'s confidence interval is above every month outside summer, but ") else "",
+         paste(parts, collapse = ", and "), ". ",
+         if (length(clear) > 0) paste0("So only ", and_list(clear), " clearly stands out from the rest of the year.")
+         else "So the summer peak is not clearly higher than the winter peak.")
+}
+
+# ---- Weekly pattern: weekdays vs weekends and holidays ----
+daytype <- peaks %>%
+  group_by(month, day_type) %>%
+  summarise(median_peak_mw = median(peak_mw), .groups = "drop")
+wk <- tapply(daytype$median_peak_mw, list(daytype$month, daytype$day_type), mean)
+gaps <- wk[, "Weekday"] - wk[, "Weekend/holiday"]
+gap_share <- gaps / wk[, "Weekday"]
+max_gap_month <- as.integer(rownames(wk))[which.max(gaps)]
+min_gap_month <- as.integer(rownames(wk))[which.min(gaps)]
+summer_gap <- mean(gaps[as.integer(rownames(wk)) %in% 6:8])
+other_gap  <- mean(gaps[!as.integer(rownames(wk)) %in% 6:8])
+s_gap <- if (summer_gap > 1.5 * other_gap) {
+  paste0("The gap is not the same all year: it is about ", fmt(summer_gap),
+         " MW in summer and about ", fmt(other_gap),
+         " MW in other months, probably because offices and businesses use a lot of air conditioning on hot weekdays.")
+} else {
+  paste0("The gap is similar across the year (about ", fmt(summer_gap), " MW in summer and ",
+         fmt(other_gap), " MW in other months), so the weekend effect comes on top of the seasonal pattern.")
+}
+dt_title <- if (all(gaps > 0)) {
+  "Weekends and holidays have lower peaks than weekdays in every month"
+} else {
+  "Weekends and holidays usually have lower peaks than weekdays"
+}
+```
+
+## Question
+
+In this part I look at two calendar patterns in daily peak demand in New England: **which
+months have the highest peaks and how stable this is from year to year, and how much lower the
+peaks are on weekends and holidays.** These two patterns are the reason we use month and day
+type as features in our forecasting model.
+
+## Data and methods
+
+I used our project dataset (`data/isne_hourly.csv`, built by `data_processing.R`), which has
+hourly electricity demand for ISO New England from the
+[U.S. Energy Information Administration, Form EIA-930](https://www.eia.gov/electricity/930-content/about.html),
+for 2019–2025. The timestamps are in UTC and show the end of each hour, so I moved each one to
+the start of the hour and converted it to New York time. `r s_days` For each day, I took the
+highest hourly value as the daily peak, in megawatts (MW).
+
+For every month of every year I calculated the median daily peak. I used the median because one
+very hot day can pull the mean up a lot. To see if the monthly pattern is stable, I made a 95%
+bootstrap confidence interval. Days in the same month are not independent (a heat wave lasts
+several days), so I did not resample single days. Instead I resampled whole years: I sampled the
+7 years with replacement `r fmt(B)` times and used the 2.5th and 97.5th percentiles of the
+averages. For the weekly pattern, I split days into weekdays and weekends/holidays and
+calculated the median daily peak for each month. I used the same holiday list as our
+forecasting model: US federal holidays, the day after Thanksgiving and Christmas Eve. The code
+is in the `seasonal_patterns` folder of our GitHub repository (random seed 5110).
+
+## Results
+
+```{r fig-month, fig.height = 3.4, fig.cap = "Typical daily peak by month. The blue band is the 95\\% bootstrap confidence interval."}
+y_note <- max(monthly$median_peak_mw)
+ggplot() +
+  annotate("rect", xmin = 5.5, xmax = 8.5, ymin = -Inf, ymax = Inf,
+           fill = summer_red, alpha = 0.07) +
+  annotate("text", x = 7, y = Inf, label = "Summer", vjust = 1.6,
+           color = summer_red, fontface = "bold", size = 3.6) +
+  geom_line(data = monthly, aes(month, median_peak_mw, group = year),
+            color = "grey80", linewidth = 0.45) +
+  geom_ribbon(data = month_ci, aes(month, ymin = lower, ymax = upper),
+              fill = main_blue, alpha = 0.18) +
+  geom_line(data = month_ci, aes(month, estimate), color = main_blue, linewidth = 1.2) +
+  geom_point(data = month_ci, aes(month, estimate), color = main_blue, size = 1.8) +
+  annotate("text", x = 0.8, y = y_note, hjust = 0, vjust = 1, size = 3.2,
+           color = "grey35", label = "Blue line: average of 7 years\nGrey lines: one line per year") +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = paste0("Typical daily peak is highest in ", month.name[top_avg$month]),
+       subtitle = "Median daily peak demand by month, ISO New England, 2019–2025",
+       x = NULL, y = "MW")
+```
+
+**Seasonal pattern.** Demand is highest in summer, goes down in spring and fall, and has a
+second, smaller peak in winter (Figure 1). On average, the highest month was
+`r month.name[top_avg$month]` (`r fmt(top_avg$estimate)` MW) and the lowest was
+`r month.name[low_avg$month]` (`r fmt(low_avg$estimate)` MW). In `r n_summer_top` of
+`r n_years` years, the highest month was July or August.`r s_aug` `r s_ci`
+
+```{r fig-daytype, fig.cap = "Median daily peak by month, weekdays vs. weekends and holidays, 2019–2025."}
+dt_ends <- daytype %>% filter(month == 12)
+ggplot(daytype, aes(month, median_peak_mw, color = day_type)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 1.6) +
+  geom_text(data = dt_ends, aes(label = day_type), hjust = -0.1, size = 3.4, fontface = "bold") +
+  scale_color_manual(values = c(Weekday = main_blue, `Weekend/holiday` = weekend_orange)) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb,
+                     expand = expansion(mult = c(0.02, 0.22))) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = dt_title,
+       subtitle = "Median daily peak demand by month",
+       x = NULL, y = "MW")
+```
+
+
+**Weekly pattern.** Figure 2 shows that peaks on weekends and holidays were lower than on
+weekdays in `r sum(gaps > 0)` of 12 months. The gap was between `r fmt(min(gaps))` MW
+(`r month.name[min_gap_month]`) and `r fmt(max(gaps))` MW (`r month.name[max_gap_month]`), about
+`r fmt(mean(gaps))` MW on average, or around `r pct(mean(gap_share))` of the weekday peak. This
+makes sense because offices, schools and many businesses are closed on these days. `r s_gap`
+
+## Discussion and limitations
+
+These two figures show that the calendar has a clear effect on peak demand: the season sets the
+general level, and weekends and holidays lower it in every month. This is why month and day
+type are useful inputs for our forecasting model. There are some limitations. First, month is
+really a stand-in for weather: the summer peak happens because people turn on air conditioning
+on hot days, so temperature would probably explain more. Second, seven years is not a lot of
+data, so the confidence intervals are wide, and 2020 may look different because of COVID.
