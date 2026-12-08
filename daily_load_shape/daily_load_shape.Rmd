@@ -1,0 +1,173 @@
+---
+title: "Daily Load Shape of Electricity Demand in New England"
+author: "Yu Ting Chen"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    fig_caption: true
+  html_document:
+    theme: flatly
+    highlight: tango
+mainfont: "Times New Roman"
+monofont: "Menlo"
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+  - |
+    ```{=latex}
+    \usepackage{caption}
+    \captionsetup{labelformat=empty}
+    \usepackage{float}
+    \floatplacement{figure}{H}
+    ```
+---
+
+```{r setup, include = FALSE}
+is_pdf <- knitr::is_latex_output()
+knitr::opts_chunk$set(echo = !is_pdf, message = FALSE, warning = FALSE,
+                      fig.width = 6.5, fig.height = 4, dpi = 150, fig.align = "center",
+                      dev = if (is_pdf) "pdf" else "png")
+library(tidyverse)
+library(lubridate)
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(panel.grid.minor = element_blank(),
+          legend.position  = "top",
+          text       = element_text(colour = "grey20"),
+          axis.text  = element_text(colour = "grey30"),
+          plot.title = element_text(face = "bold", size = 12),
+          plot.subtitle = element_text(size = 10, colour = "grey40"),
+          plot.title.position = "plot")
+)
+
+study_years <- 2019:2025
+```
+
+```{css, echo = FALSE, include = knitr::is_html_output()}
+.main-container {
+  max-width: 1200px;
+}
+body {
+  font-size: 16px;
+}
+h1.title {
+  font-size: 32px;
+  font-weight: bold;
+}
+h4.author {
+  font-size: 18px;
+  font-weight: bold;
+}
+h1:not(.title) {
+  font-size: 23px;
+  margin-top: 32px;
+}
+.caption {
+  font-size: 14px;
+  color: #555555;
+}
+pre, code {
+  font-size: 14px;
+}
+```
+
+This analysis examines how the hourly electricity demand in New England changed from
+2019 to 2025.
+\vspace{0.6cm}
+
+```{r load}
+if (!file.exists("data/isne_hourly.csv")) source("download_data.R")
+
+raw <- read_csv("data/isne_hourly.csv", show_col_types = FALSE)
+
+demand <- raw |>
+  filter(between(demand, 5000, 30000)) |>
+  mutate(
+    local    = with_tz(utc_time - hours(1), "America/New_York"),
+    date     = as_date(local),
+    hour     = hour(local),
+    month    = month(local),
+    year     = year(local),
+    season   = case_when(month %in% c(12, 1, 2) ~ "Winter",
+                         month %in% 3:5         ~ "Spring",
+                         month %in% 6:8         ~ "Summer",
+                         TRUE                   ~ "Fall") |>
+               factor(levels = c("Winter", "Spring", "Summer", "Fall"))
+  ) |>
+  filter(year %in% study_years)
+
+shape <- demand |>
+  group_by(date) |>
+  mutate(norm = demand / mean(demand)) |>
+  ungroup() |>
+  group_by(season, year, hour) |>
+  summarise(norm = mean(norm), .groups = "drop")
+```
+
+```{r demand-by-year, fig.width = if (knitr::is_latex_output()) 6.5 else 9, fig.height = if (knitr::is_latex_output()) 3.7 else 4.3, out.width = if (knitr::is_html_output()) "100%" else NULL}
+highlight_years <- c(2019, 2025)
+
+profile_yr <- demand |>
+  group_by(season, year, hour) |>
+  summarise(mw = mean(demand), .groups = "drop") |>
+  mutate(year_group = case_when(year == 2019 ~ "2019",
+                                year == 2025 ~ "2025",
+                                TRUE         ~ "2020-2024") |>
+           factor(levels = c("2019", "2020-2024", "2025")))
+
+peaks_hl <- profile_yr |>
+  filter(year %in% highlight_years) |>
+  group_by(season, year) |>
+  slice_max(mw, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+profile_yr |>
+  ggplot(aes(hour, mw, color = year_group, group = year)) +
+  geom_line(data = filter(profile_yr, !year %in% highlight_years), linewidth = 0.35) +
+  geom_line(data = filter(profile_yr, year %in% highlight_years), linewidth = 0.9) +
+  geom_point(data = peaks_hl, size = 2.2) +
+  facet_wrap(~season, nrow = 1) +
+  scale_color_manual(values = c("2019" = "#2a78d6", "2020-2024" = "grey80", "2025" = "#d7301f"),
+                     breaks = c("2019", "2020-2024", "2025")) +
+  scale_x_continuous(breaks = seq(0, 23, 6)) +
+  scale_y_continuous(labels = scales::comma) +
+  guides(color = guide_legend(override.aes = list(linewidth = c(0.9, 0.35, 0.9),
+                                                  shape = NA))) +
+  labs(title = "Average hourly demand by season, 2019-2025",
+       subtitle = "Gray lines show 2020-2024; dots mark the daily peak",
+       x = "Hour of day (local)", y = "Mean demand (MW)", color = NULL)
+```
+
+**Key findings**
+
+- Winter, spring, and fall have two daily peaks in every year, around 6–8 AM and 5–7 PM.
+- From 2019 to 2025, midday demand (10 AM–4 PM) fell by about 1,500–2,000 MW in spring, summer, and fall.
+- In these three seasons, the evening peak stayed at roughly the same level.
+- Winter is the exception: demand in 2025 was higher than in 2019 at most hours, especially overnight.
+
+```{r overlay, fig.width = if (knitr::is_latex_output()) 6.5 else 9, fig.height = if (knitr::is_latex_output()) 3.8 else 4.4, out.width = if (knitr::is_html_output()) "100%" else NULL}
+shape |>
+  filter(year %in% c(2019, 2025)) |>
+  pivot_wider(names_from = year, values_from = norm, names_prefix = "y") |>
+  ggplot(aes(hour)) +
+  geom_ribbon(aes(ymin = pmin(y2019, y2025), ymax = y2019), fill = "#2a78d6", alpha = 0.15) +
+  geom_line(aes(y = y2019, color = "2019"), linewidth = 0.8) +
+  geom_line(aes(y = y2025, color = "2025"), linewidth = 0.8) +
+  facet_wrap(~season, nrow = 1) +
+  scale_color_manual(values = c("2019" = "#2a78d6", "2025" = "#d7301f")) +
+  scale_x_continuous(breaks = seq(0, 23, 6)) +
+  labs(title = "Normalized load shape by season, 2019 vs. 2025",
+       subtitle = "Each hour's demand divided by that day's mean\nShading shows where 2025 is below 2019",
+       x = "Hour of day (local)", y = "Demand / daily mean", color = NULL)
+```
+
+**Key findings**
+
+- With the level of demand removed, the midday share still fell by about 5–10 percentage points from 2019 to 2025 in all four seasons.
+- The decline is smallest in winter, when there is the least sunlight.
+- This pattern is consistent with the growth of rooftop solar.
+
+**Data source:** U.S. Energy Information Administration, Hourly Electric Grid Monitor
+(Form EIA-930), ISO New England balancing authority, 2019–2025.
