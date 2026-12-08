@@ -12,7 +12,7 @@ output:
 ```{r setup, include = FALSE}
 knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.width = 6.5,
                       fig.height = 3.6, fig.align = "center",
-                      dev.args = list(pdf = list(encoding = "WinAnsi.enc")))
+                      dev.args = if (knitr::is_latex_output()) list(encoding = "WinAnsi.enc"))
 library(tidyverse)
 library(parsnip)
 set.seed(5110)

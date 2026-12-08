@@ -78,9 +78,7 @@ This analysis examines how the hourly electricity demand in New England changed 
 \vspace{0.6cm}
 
 ```{r load}
-if (!file.exists("data/isne_hourly.csv")) source("download_data.R")
-
-raw <- read_csv("data/isne_hourly.csv", show_col_types = FALSE)
+raw <- read_csv("../data/isne_hourly.csv", show_col_types = FALSE)
 
 demand <- raw |>
   filter(between(demand, 5000, 30000)) |>
