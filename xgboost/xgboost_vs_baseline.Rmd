@@ -17,18 +17,16 @@ library(tidyverse)
 library(parsnip)
 set.seed(5110)
 theme_set(theme_minimal(base_size = 11) + theme(legend.position = "top"))
-xgb_labels <- c(none = "XGBoost (calendar + lags)",
-                forecast = "XGBoost (calendar + lags + forecast weather)")
-xgb_label <- xgb_labels[["forecast"]]  # the version used after the first chart
-cols <- set_names(c("grey20", "#2a78d6", "#eb6834", "#1baf7a"),
+xgb_labels <- c(none = "XGBoost V1", forecast = "XGBoost V2", trained_fc = "XGBoost V3")
+xgb_label <- xgb_labels[["trained_fc"]]  # the version used after the first chart
+hindsight_labels <- c(observed = "XGBoost, observed weather",
+                      solar = "XGBoost + solar, observed weather")
+cols <- set_names(c("grey20", "#2a78d6", "#1baf7a", "#eb6834"),
                   c("Actual", xgb_label, "ISO forecast", "Seasonal naive"))
 ```
 
 ISO New England hourly demand (EIA-930) with load-weighted weather. Train 2019–2023, test
-2024–2025. Baselines: **ISO forecast** (ISO's published day-ahead forecast) and **seasonal
-naive** (same hour one week earlier). XGBoost uses **calendar** features (hour, day of week,
-time of year, holidays) and **lags** (demand 2 and 7 days earlier), with and without weather
-(first chart).
+2024–2025.
 
 ```{r data}
 holidays <- c("USNewYearsDay", "USMLKingsBirthday", "USWashingtonsBirthday", "USMemorialDay",
@@ -73,20 +71,50 @@ weather <- c("temp", "dew_point", "cloud_cover", "wind_speed", "hdd", "cdd")
 fit_none <- fit_xgb(select(train, demand, all_of(calendar)))
 fit_weather <- fit_xgb(select(train, demand, all_of(c(calendar, weather))))
 
-# Test on the weather forecasts that would be known when forecasting (no solar forecast)
-test_fc <- mutate(test, temp = temp_fc, dew_point = dew_point_fc,
-                  cloud_cover = cloud_cover_fc, wind_speed = wind_speed_fc,
-                  hdd = pmax(65 - temp, 0), cdd = pmax(temp - 65, 0))
+# Swap in the weather forecasts that would be known when forecasting (no solar forecast)
+use_forecasts <- \(data) mutate(data, temp = temp_fc, dew_point = dew_point_fc,
+                                cloud_cover = cloud_cover_fc, wind_speed = wind_speed_fc,
+                                hdd = pmax(65 - temp, 0), cdd = pmax(temp - 65, 0))
+test_fc <- use_forecasts(test)
+
+# Same features, but trained on the forecasts too, so training matches testing
+fit_weather_fc <- fit_xgb(select(use_forecasts(train), demand, all_of(c(calendar, weather))))
 
 # Test-set predictions from each version
 xgb_preds <- list(none = predict(fit_none, test)$.pred,
-                  forecast = predict(fit_weather, test_fc)$.pred)
+                  forecast = predict(fit_weather, test_fc)$.pred,
+                  trained_fc = predict(fit_weather_fc, test_fc)$.pred)
+
+# Hindsight versions for the solar section: the same features trained and tested on observed
+# weather, with and without observed solar
+fit_weather_solar <- fit_xgb(select(train, demand, all_of(c(calendar, weather, "solar"))))
+hindsight_preds <- list(observed = predict(fit_weather, test)$.pred,
+                        solar = predict(fit_weather_solar, test)$.pred)
+
+mape <-\(pred) 100 * mean(abs(pred - test$demand) / test$demand)
+pct <- \(x) sprintf("%.2f%%", x)
 ```
 
-```{r weather-comparison, fig.height = 2.6}
-mape <- \(pred) 100 * mean(abs(pred - test$demand) / test$demand)
-pct <- \(x) sprintf("%.2f%%", x)
+The bar chart below shows how each model performs on the 2024–2025 test data. The seasonal
+naive model, which just predicts demand from the same hour one week earlier, has a MAPE of
+`r pct(mape(test$lag_168))`. It serves as a lower-bound reference that any useful model should
+beat.
 
+- **XGBoost V1** uses only calendar features (hour, day of week, time of year, holidays) and
+  lags (demand 2 and 7 days earlier). It beats seasonal naive with a MAPE of
+  `r pct(mape(xgb_preds$none))`.
+- **XGBoost V2** adds weather (temperature, dew point, cloud cover and wind speed), which cuts
+  MAPE to `r pct(mape(xgb_preds$forecast))`. It is trained on observed weather but tested on
+  Open-Meteo forecasts made 2 days earlier. This mimics real-time conditions, where the next
+  day's observed weather is not available yet.
+- **XGBoost V3** is V2 trained on the forecasts too, so it sees the same kind of weather data
+  in training and testing. Its MAPE of `r pct(mape(xgb_preds$trained_fc))` is almost the same
+  as V2's.
+
+While our models perform well, they still lag behind ISO's published day-ahead forecast
+(`r pct(mape(test$iso_forecast))`).
+
+```{r weather-comparison, fig.height = 2.2}
 # Horizontal bars of test-set MAPE; `models` has columns model, mape and fill
 plot_bars <- \(models, title) models |>
   ggplot(aes(mape, fct_rev(fct_inorder(model)))) +
@@ -98,27 +126,38 @@ plot_bars <- \(models, title) models |>
   theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
         plot.title.position = "plot")
 
-tibble(model = c("Seasonal naive (baseline)", xgb_labels[names(xgb_preds)], "ISO forecast"),
+test_error <- tibble(model = c("Seasonal naive (baseline)", xgb_labels[names(xgb_preds)],
+                               "ISO forecast"),
        mape = c(mape(test$lag_168), map_dbl(xgb_preds, mape), mape(test$iso_forecast)),
        fill = cols[c("Seasonal naive", rep(xgb_label, length(xgb_preds)), "ISO forecast")]) |>
   plot_bars("Test-set error by model, 2024–2025 (lower is better)")
+test_error
+
+# Half-width copy for one cell of a two-column table in the written report
+dir.create("figures", showWarnings = FALSE)
+ggsave("figures/test_error_by_model.png",
+       test_error + labs(title = "Test-set error by model, 2024–2025\n(lower is better)") +
+         coord_cartesian(clip = "off") + theme(plot.margin = margin(5.5, 25, 5.5, 5.5)),
+       width = 3.1, height = 2.3, scale = 1.5, dpi = 200, bg = "white")
 ```
 
-The table and charts below use **XGBoost (calendar + lags + forecast weather)**: trained on observed weather,
-tested on Open-Meteo forecasts made 2 days ahead (solar dropped: no forecast available).
+The table and charts below use **XGBoost V3**. The last two rows are hindsight models (see below).
 
 ```{r metrics}
 preds <- test |>
-  mutate(!!xgb_label := xgb_preds$forecast, `ISO forecast` = iso_forecast,
+  mutate(!!xgb_label := xgb_preds$trained_fc, `ISO forecast` = iso_forecast,
          `Seasonal naive` = lag_168) |>
   pivot_longer(c(all_of(xgb_label), `ISO forecast`, `Seasonal naive`),
                names_to = "model", values_to = "pred")
 
+# The table also has the hindsight versions, listed after the real forecasts
 preds |>
+  bind_rows(list_rbind(imap(hindsight_preds, \(pred, name)
+                            tibble(model = hindsight_labels[[name]], demand = test$demand, pred)))) |>
   summarise(`MAPE (%)` = 100 * mean(abs(pred - demand) / demand),
             `MAE (MW)` = mean(abs(pred - demand)),
             `RMSE (MW)` = sqrt(mean((pred - demand)^2)), .by = model) |>
-  arrange(`MAPE (%)`) |>
+  arrange(model %in% hindsight_labels, `MAPE (%)`) |>
   rename(Model = model) |>
   knitr::kable(digits = c(0, 2, 0, 0), format.args = list(big.mark = ","), booktabs = TRUE)
 ```
@@ -152,24 +191,18 @@ plot_mape(month, title = "Error by month (2024–2025)", x = NULL) +
 ## Could solar data close the gap with ISO?
 
 Rooftop solar lowers the demand the grid sees on sunny afternoons, and ISO's forecast accounts
-for it. Our forecast model has no solar input because the archived 2-day-ahead weather
+for it. XGBoost V3 has no solar input because the archived 2-day-ahead weather
 forecasts we use (Open-Meteo, JMA model) include no solar forecast. To see whether solar could
-close the gap, we tested the best case: the weather that actually occurred instead of
-forecasts, with and without observed solar irradiance. This is a hindsight test, not a
+close the gap, we tested the best case: the same features, trained and tested on the weather
+that actually occurred instead of forecasts, with and without observed solar irradiance. This is a hindsight test, not a
 forecast that could be made in practice.
 
 ```{r solar, fig.height = 2.6}
-# Same weather model as above, tested on observed instead of forecast weather, plus a
-# model that also gets observed solar
-fit_weather_solar <- fit_xgb(select(train, demand, all_of(c(calendar, weather, "solar"))))
-hindsight <- c(forecast = mape(xgb_preds$forecast),
-               observed = mape(predict(fit_weather, test)$.pred),
-               solar = mape(predict(fit_weather_solar, test)$.pred),
+hindsight <- c(forecast = mape(xgb_preds$trained_fc), map_dbl(hindsight_preds, mape),
                iso = mape(test$iso_forecast))
 gap_closed <- with(as.list(hindsight), 100 * (forecast - solar) / (forecast - iso))
 
-tibble(model = c(xgb_label, "XGBoost (calendar + lags + observed weather)",
-                 "XGBoost (calendar + lags + observed weather + solar)", "ISO forecast"),
+tibble(model = c(xgb_label, hindsight_labels, "ISO forecast"),
        mape = hindsight,
        fill = cols[c(rep(xgb_label, 3), "ISO forecast")]) |>
   plot_bars("With perfect weather and solar data, 2024–2025 (lower is better)")
@@ -181,5 +214,43 @@ behind ISO's `r pct(hindsight[["iso"]])`: together they close only `r round(gap_
 gap between our forecast model and ISO. The rest likely comes from what ISO's forecast has
 beyond weather inputs, such as separate models for each load zone and review by its
 forecasters.
+
+## Are the differences significant?
+
+Diebold-Mariano tests check whether each gap in the first chart is real or could be noise.
+Each test compares two models' hourly percentage errors over 2024–2025, allowing for errors
+that persist across neighboring hours.
+
+```{r significance}
+forecasts <- list(`Seasonal naive` = test$lag_168, `XGBoost V1` = xgb_preds$none,
+                  `XGBoost V2` = xgb_preds$forecast, `XGBoost V3` = xgb_preds$trained_fc,
+                  `ISO forecast` = test$iso_forecast)
+pct_error <- \(pred) (pred - test$demand) / test$demand
+
+# power = 1 tests absolute percentage error (the loss behind MAPE); h = 48, the 2-day
+# forecast horizon, sets how far apart in hours errors are allowed to be correlated
+dm <- tribble(~a, ~b,
+              "XGBoost V1", "Seasonal naive",
+              "XGBoost V2", "XGBoost V1",
+              "XGBoost V3", "XGBoost V2",
+              "XGBoost V3", "ISO forecast") |>
+  mutate(diff = map2_dbl(a, b, \(a, b) mape(forecasts[[a]]) - mape(forecasts[[b]])),
+         test = map2(a, b, \(a, b) forecast::dm.test(pct_error(forecasts[[a]]),
+                                                     pct_error(forecasts[[b]]), h = 48,
+                                                     power = 1, varestimator = "bartlett")),
+         stat = map_dbl(test, "statistic"), p = map_dbl(test, "p.value"))
+
+dm |>
+  transmute(Comparison = paste(a, "vs.", b),
+            `MAPE difference (points)` = sprintf("%+.2f", diff),
+            `DM statistic` = round(stat, 1),
+            `p-value` = format.pval(p, digits = 2, eps = 0.001)) |>
+  knitr::kable(align = "lrrr", booktabs = TRUE)
+```
+
+A negative difference means the first model has lower error. Each step from seasonal naive to
+V1 to V2 is significant (p < 0.001), and so is V3's gap to ISO. V3 vs. V2 is not
+(p = `r sprintf("%.2f", with(dm, p[a == "XGBoost V3" & b == "XGBoost V2"]))`): training on
+forecasts does not measurably change accuracy.
 
 
